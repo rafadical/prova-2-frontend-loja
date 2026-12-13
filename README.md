@@ -109,6 +109,8 @@ Os resultados abaixo foram copiados de uma execução real, num clone novo do re
 
 ### Redes
 
+Nos nomes abaixo tirei o prefixo do projeto (`prova-2-frontend-loja-`) e o sufixo `-1` que o Compose acrescenta.
+
 ```text
 $ docker network inspect prova-2-frontend-loja_edge-network --format '{{range .Containers}}{{.Name}} {{end}}'
 grafana-container  nginx-container  nodemcp-container  nodeweb-container  nodewebsocket-container
@@ -130,7 +132,7 @@ Notas sobre a tabela 7.1:
 ```text
 # 1. (acima) a lista de containers bate com a tabela
 
-# 2. Do host: as portas de dados recusam
+# 2. Do host: as portas de dados recusam (no Windows testei com o /dev/tcp do Git Bash, que equivale ao nc)
 $ nc -zv localhost 5432   ->  recusada
 $ nc -zv localhost 9200   ->  recusada
 $ nc -zv localhost 6379   ->  recusada
