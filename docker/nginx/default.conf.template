@@ -1,0 +1,43 @@
+server {
+    listen ${NGINX_PORT};
+
+    # O DNS do Docker: resolve o nome do container a cada 10 s (container reiniciado troca de IP e não dá 502)
+    resolver 127.0.0.11 valid=10s ipv6=off;
+
+    # O public-volume (escrito pelo container do Vite), montado só para leitura
+    root /var/www/public;
+    index index.html;
+
+    client_max_body_size 10M;
+
+    # API: só /api/ chega ao Node. /metrics nunca passa daqui (só o Prometheus, pela data-network)
+    location /api/ {
+        set $nodeweb nodeweb_host:3000;
+        proxy_pass http://$nodeweb;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # WebSocket (Socket.IO): repassa o Upgrade; o cookie auth_token vai junto no handshake
+    location /socket.io/ {
+        set $nodewebsocket nodewebsocket_host:3001;
+        proxy_pass http://$nodewebsocket;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 1h;
+    }
+
+    # Views: /produtos procura produtos.html no volume
+    location / {
+        try_files $uri $uri.html $uri/ =404;
+    }
+
+    error_page 404 /404.html;
+}

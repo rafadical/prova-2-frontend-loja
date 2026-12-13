@@ -1,0 +1,307 @@
+# Prova 2 · Loja. Um comando sobe tudo: docker compose up -d --build
+# Duas redes: edge-network (fronteira: o que o navegador ou a IA alcança) e data-network (dados: nada de fora entra)
+
+x-node: &node
+  env_file:
+    - .env
+  environment: &node-env
+    IS_DOCKER: "true"
+    POSTGRES_HOST: postgres_host
+    POSTGRES_PORT: 5432
+    ELASTIC_HOST: elasticsearch_host
+    ELASTIC_PORT: 9200
+    RABBITMQ_HOST: rabbitmq_host
+    RABBITMQ_PORT: 5672
+    REDIS_HOST: redis_host
+    REDIS_PORT: 6379
+  volumes:
+    - ./src:/app
+    - nodemodules-volume:/app/node_modules
+  restart: unless-stopped
+
+services:
+
+  # ── FRONTEIRA ─────────────────────────────────────────────
+
+  # Nginx (do curso): serve o public-volume (só leitura) e repassa /api/ e /socket.io/
+  nginx-container:
+    build:
+      context: .
+      dockerfile: docker/nginx/Dockerfile
+    environment:
+      NGINX_PORT: 80
+    ports:
+      - "${NGINX_WEB_PORT:-8080}:80"
+    volumes:
+      - public-volume:/var/www/public:ro
+    depends_on:
+      nodeweb-container:
+        condition: service_started
+      nodewebsocket-container:
+        condition: service_started
+      nodevitecompiler-container:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - edge-network
+
+  # Compilador do Vite: ESCREVE o build (vite build --watch) no public-volume. Não precisa de rede nenhuma
+  nodevitecompiler-container:
+    build:
+      context: .
+      dockerfile: docker/node-vite-compiler/Dockerfile
+    volumes:
+      - public-volume:/app/public
+      - ./src/resources:/app/resources
+    network_mode: none
+    restart: unless-stopped
+
+  # Vite em modo HMR (desenvolvimento): http://localhost:5172, repassa /api e /socket.io ao Node pela fronteira
+  nodevitehmr-container:
+    build:
+      context: .
+      dockerfile: docker/node-vite-hmr/Dockerfile
+    volumes:
+      - ./src/resources:/app/resources
+    ports:
+      - "${VITE_HMR_PORT:-5172}:5172"
+    profiles:
+      - dev
+    networks:
+      - edge-network
+
+  # ── PONTES (fronteira + dados) ────────────────────────────
+
+  # _web.js: Controllers
+  nodeweb-container:
+    <<: *node
+    build:
+      context: .
+      dockerfile: docker/node-web/Dockerfile
+    command: ["node", "_web.js"]
+    volumes:
+      - ./src:/app
+      - nodemodules-volume:/app/node_modules
+      - products-volume:/app/storage/products   # as imagens enviadas no upload
+    depends_on:
+      postgres-container:
+        condition: service_healthy
+      elasticsearch-container:
+        condition: service_healthy
+      rabbitmq-container:
+        condition: service_healthy
+      redis-container:
+        condition: service_healthy
+    networks:
+      edge-network:
+        aliases: [nodeweb_host]
+      data-network:
+        aliases: [nodeweb_host]
+
+  # _websocket.js: Events (chat:join, chat:message, chat:typing)
+  nodewebsocket-container:
+    <<: *node
+    build:
+      context: .
+      dockerfile: docker/node-web/Dockerfile
+    command: ["node", "_websocket.js", "--exchange", "notifications", "--port", "3001"]
+    depends_on:
+      rabbitmq-container:
+        condition: service_healthy
+      postgres-container:
+        condition: service_healthy
+      redis-container:
+        condition: service_healthy
+    networks:
+      edge-network:
+        aliases: [nodewebsocket_host]
+      data-network:
+        aliases: [nodewebsocket_host]
+
+  # _mcp.js: Tools. A porta publicada é o que o harness da IA enxerga (http://localhost:3003/mcp)
+  nodemcp-container:
+    <<: *node
+    build:
+      context: .
+      dockerfile: docker/node-web/Dockerfile
+    command: ["node", "_mcp.js", "--transport", "http", "--port", "3003"]
+    ports:
+      - "${MCP_PORT:-3003}:3003"
+    depends_on:
+      postgres-container:
+        condition: service_healthy
+      elasticsearch-container:
+        condition: service_healthy
+      redis-container:
+        condition: service_healthy
+    networks:
+      edge-network:
+        aliases: [nodemcp_host]
+      data-network:
+        aliases: [nodemcp_host]
+
+  # Grafana: lê o Prometheus (dados) e é aberto no navegador (fronteira)
+  grafana-container:
+    image: grafana/grafana:12.1.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports:
+      - "${GRAFANA_PORT:-3002}:3000"
+    volumes:
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana-volume:/var/lib/grafana
+    depends_on:
+      prometheus-container:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - edge-network
+      - data-network
+
+  # ── DADOS (sem porta publicada) ───────────────────────────
+
+  # _worker.js --queue=save-message: SaveMessageJob grava as mensagens do chat
+  nodeworkersavemessage-container:
+    <<: *node
+    build:
+      context: .
+      dockerfile: docker/node-web/Dockerfile
+    command: ["node", "_worker.js", "--queue", "save-message"]
+    depends_on:
+      rabbitmq-container:
+        condition: service_healthy
+      postgres-container:
+        condition: service_healthy
+    networks:
+      - data-network
+
+  # _worker.js --queue=sync-elastic: SyncElasticJob, o único que escreve no índice do Elasticsearch
+  nodeworkersyncelastic-container:
+    <<: *node
+    build:
+      context: .
+      dockerfile: docker/node-web/Dockerfile
+    command: ["node", "_worker.js", "--queue", "sync-elastic"]
+    depends_on:
+      rabbitmq-container:
+        condition: service_healthy
+      postgres-container:
+        condition: service_healthy
+      elasticsearch-container:
+        condition: service_healthy
+    networks:
+      - data-network
+
+  # _command.js: efêmero, só roda a pedido (docker compose run --rm nodecommand-container node _command.js migrate)
+  nodecommand-container:
+    <<: *node
+    build:
+      context: .
+      dockerfile: docker/node-web/Dockerfile
+    command: ["node", "_command.js", "--help"]
+    restart: "no"
+    profiles:
+      - command
+    depends_on:
+      postgres-container:
+        condition: service_healthy
+      rabbitmq-container:
+        condition: service_healthy
+    networks:
+      - data-network
+
+  postgres-container:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      TZ: America/Sao_Paulo
+    volumes:
+      - postgres-volume:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 3s
+      retries: 30
+    restart: unless-stopped
+    networks:
+      data-network:
+        aliases: [postgres_host]
+
+  elasticsearch-container:
+    image: elasticsearch:9.5.5
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false   # sem senha só porque NÃO tem porta publicada
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    volumes:
+      - elastic-volume:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health || exit 1"]
+      interval: 5s
+      retries: 40
+    restart: unless-stopped
+    networks:
+      data-network:
+        aliases: [elasticsearch_host]
+
+  rabbitmq-container:
+    image: rabbitmq:3.13.1-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+    ports:
+      - "${RABBITMQ_PANEL_PORT:-15672}:15672"   # só o painel (justificado no README); a 5672 fica na data-network
+    volumes:
+      - rabbitmq-volume:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      retries: 30
+    restart: unless-stopped
+    networks:
+      data-network:
+        aliases: [rabbitmq_host]
+
+  redis-container:
+    image: redis:7.4-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 30
+    restart: unless-stopped
+    networks:
+      data-network:
+        aliases: [redis_host]
+
+  # Prometheus: busca (pull) o /metrics do nodeweb pela data-network a cada 5 s
+  prometheus-container:
+    image: prom/prometheus:v3.5.0
+    volumes:
+      - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-volume:/prometheus
+    depends_on:
+      nodeweb-container:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      data-network:
+        aliases: [prometheus_host]
+
+networks:
+  edge-network:
+    driver: bridge
+  data-network:
+    driver: bridge
+
+volumes:
+  nodemodules-volume:
+  public-volume:
+  products-volume:
+  postgres-volume:
+  elastic-volume:
+  rabbitmq-volume:
+  prometheus-volume:
+  grafana-volume:

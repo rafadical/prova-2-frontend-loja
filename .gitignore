@@ -1,0 +1,9 @@
+.env
+node_modules/
+/src/public/
+/src/storage/products/*
+!/src/storage/products/.gitkeep
+/src/storage/logs/*
+!/src/storage/logs/.gitkeep
+.claude/
+.mcp.json
