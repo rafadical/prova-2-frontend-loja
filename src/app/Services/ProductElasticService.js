@@ -45,7 +45,8 @@ async function searchIds(q, { page, limit }) {
             multi_match: {
                 query: q,
                 fields: ['name^3', 'description', 'seller'],
-                fuzziness: 'AUTO'
+                fuzziness: 'AUTO',
+                operator: 'and' // todas as palavras precisam aparecer (cada uma com tolerância a erro)
             }
         }
     }, { validateStatus: (status) => status === 200 || status === 404 })
